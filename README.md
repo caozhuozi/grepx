@@ -55,13 +55,13 @@ s, err := grep.Compile("ERROR", grep.Options{
 })
 ```
 
-The fast path searches buffered bytes for a nonempty, case-sensitive fixed
-string. It skips complete nonmatching lines in one step, counts their LFs,
+Block skipping supports nonempty case-sensitive fixed strings and
+case-insensitive ASCII fixed strings, including in mixed UTF-8 text. It skips complete nonmatching lines in one step, counts their LFs,
 and leaves the candidate line and incomplete suffix to the line reader.
 It never waits for a whole block. The same line reader handles long lines,
 CRLF, fragments and callbacks in every mode.
 
-Regexps, Word, IgnoreCase, Invert and required leading context use line
+Regexps, Word, non-ASCII case-insensitive patterns, Invert and required leading context use line
 scanning. Trailing context is read line by line. Count-only searches need
 no context. A buffer larger than MaxLineBytes is checked line by line
 until skipping is safe. Block is an optimization hint. Dense hits can
@@ -172,11 +172,30 @@ Repeat on the target host before projecting service latency.
 
 For a nonempty ASCII literal with Fixed and IgnoreCase enabled and Word
 disabled, Compile builds a KMP prefix table once. The scanner folds ASCII
-bytes during comparison without allocating a lowercased line. If a non-ASCII
-byte appears before a match, Go regexp checks the remaining input, including
-any partial prefix. For example, "disk" also matches "DIſK". OnlyMatching
-returns the original spelling. Non-ASCII patterns, empty patterns and Word
-use regexp directly. This optimization operates within individual lines.
+bytes during comparison without allocating a lowercased line. At startup,
+the package derives non-ASCII equivalents of ASCII characters from
+Go's unicode.SimpleFold cycles. For example, "disk" matches "DIſK".
+Other non-ASCII characters break partial matches without triggering a
+regexp rescan. OnlyMatching reports the original spelling and byte span.
+Non-ASCII patterns, empty patterns and Word still use regexp.
+
+BenchmarkMixedJSONL compares 65,536 equal-length JSONL records with
+"sample" or "样本" near the start of each record. The query "disk" has
+64 mixed-case hits. Run with Go 1.13.12:
+
+```sh
+go test -run '^$' -bench MixedJSONL -benchtime=3x -count=5 -cpu=1
+```
+
+Median elapsed times on a shared Linux amd64 host, alternating the
+baseline (3f97b16 plus the benchmark) and the optimized build:
+
+| Label | Mode | Baseline | Optimized |
+|---|---|---:|---:|
+| ASCII | Line | 27.95 ms | 13.92 ms |
+| ASCII | Block | 27.16 ms | 8.28 ms |
+| Chinese | Line | 156.43 ms | 15.27 ms |
+| Chinese | Block | 165.19 ms | 11.77 ms |
 
 ### Workload benchmarks
 
@@ -188,20 +207,7 @@ GREPX_GIB=1 go test -run '^$' -bench '^BenchmarkFile1GiB$' -benchtime=1x -benchm
 BenchmarkIgnoreCase compares a compiled fixed matcher against the equivalent
 quoted case-insensitive regexp on identical input. BenchmarkText scans
 Chinese text, JSONL and a 4 MiB JSON line. Both use in-memory readers and
-verify counts. Sample medians on Linux amd64 with Go 1.13.12 follow.
-
-| Input (4096 lines) | Fixed IgnoreCase | Regexp |
-|---|---:|---:|
-| ASCII miss | 0.79 ms | 5.99 ms |
-| ASCII hit | 1.23 ms | 22.38 ms |
-| Repeated ASCII prefix | 23.41 ms | 367.62 ms |
-| Unicode fold | 7.38 ms | 3.42 ms |
-
-The fallback can scan a prefix twice. Timings varied on the shared host.
-A separate five-run Unicode check with -cpu=1 and -benchtime=300ms measured
-2.14 ms fixed and 1.75 ms regexp. BenchmarkText measured 440 MB/s for
-Chinese text, 159 MB/s for JSONL and 630 MB/s for the 4 MiB line. The long
-line allocated about 22 MiB cumulatively per scan as scratch space grew.
+verify counts. Use -benchmem to track scratch allocations for long lines.
 
 BenchmarkFile1GiB needs more than 1 GiB free in TMPDIR. Choose a disk-backed
 directory if the system temporary directory is a RAM filesystem. The benchmark

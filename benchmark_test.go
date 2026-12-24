@@ -110,3 +110,20 @@ func BenchmarkFile1GiB(b *testing.B) {
 	}
 	b.StopTimer()
 }
+
+// BenchmarkMixedJSONL keeps the byte size, hit positions and query identical.
+func BenchmarkMixedJSONL(b *testing.B) {
+	for _, sample := range []struct{ name, label string }{{"ASCII", "sample"}, {"Chinese", "样本"}} {
+		row := "{\"label\":\"" + sample.label + "\",\"message\":\"step=100 loss=0.42 status=okay\"}\n"
+		batch := strings.Repeat(row, 1023) + strings.Replace(row, "okay", "DiSk", 1)
+		input := strings.Repeat(batch, 64)
+		for _, mode := range []struct {
+			name string
+			mode grep.Mode
+		}{{"Line", grep.Line}, {"Block", grep.Block}} {
+			b.Run(sample.name+"/"+mode.name, func(b *testing.B) {
+				benchText(b, input, "disk", grep.Options{Fixed: true, IgnoreCase: true, Mode: mode.mode}, 64)
+			})
+		}
+	}
+}
