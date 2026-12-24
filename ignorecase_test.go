@@ -50,3 +50,21 @@ func TestFixedIgnoreCase(t *testing.T) {
 		}
 	}
 }
+
+func TestMixedFoldBlocks(t *testing.T) {
+	// Split a Kelvin sign across the default read boundary.
+	prefix := "start\n" + strings.Repeat("x", 16383-len("start\n")-4)
+	input := prefix + "DIſK\r\n" + strings.Repeat("中文 di中sk\n", 3000) + "中DiſKdisk\n后文\nDISK"
+	want := []grep.Event{{Line: 2, Text: "DIſK"}, {Line: 3, Text: "中文 di中sk", Context: true}, {Line: 3003, Text: "DiſK"}, {Line: 3003, Text: "disk"}, {Line: 3004, Text: "后文", Context: true}}
+	for _, mode := range []grep.Mode{grep.Line, grep.Block, grep.Auto} {
+		s := must(t, "disk", grep.Options{Mode: mode, Fixed: true, IgnoreCase: true, OnlyMatching: true, MaxMatches: 2, After: 1})
+		var got []grep.Event
+		n, err := s.Search(context.Background(), strings.NewReader(input), func(e grep.Event) error {
+			got = append(got, e)
+			return nil
+		})
+		if err != nil || n != 2 || !reflect.DeepEqual(got, want) {
+			t.Fatalf("mode %v: %d %v %v", mode, n, err, got)
+		}
+	}
+}

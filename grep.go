@@ -9,6 +9,8 @@ import (
 	"io"
 	"os"
 	"regexp"
+	"unicode"
+	"unicode/utf8"
 )
 
 // ErrLineTooLong indicates that a line exceeded MaxLineBytes.
@@ -74,6 +76,9 @@ func Compile(pattern string, o Options) (*Searcher, error) {
 		}
 		if o.IgnoreCase && !o.Word && pattern != "" {
 			s.fold = compileASCII(pattern)
+			if s.fold != nil {
+				return s, nil
+			}
 		}
 		pattern = regexp.QuoteMeta(pattern)
 	}
@@ -138,27 +143,79 @@ func (a *asciiPattern) advance(j int, c byte) int {
 	return 0
 }
 
-// A non-ASCII byte before a hit requires retrying the whole remaining
-// input: a Unicode fold (e.g. Kelvin sign to K) may complete a partial hit.
-func (a *asciiPattern) index(p []byte) (int, bool) {
-	j := 0
-	for i, c := range p {
-		if c >= 128 {
-			return -1, false
+// Enumerate the Go toolchain's simple-fold cycles once. Only UTF-8
+// sequences in these cycles can participate in an ASCII literal match.
+type foldAlias struct {
+	encoded []byte
+	lower   byte
+}
+
+var asciiAliases = func() [256][]foldAlias {
+	var table [256][]foldAlias
+	for c := rune(0); c < utf8.RuneSelf; c++ {
+		if 'A' <= c && c <= 'Z' {
+			continue
 		}
-		j = a.advance(j, lowerASCII(c))
-		if j == len(a.lower) {
-			return i + 1 - j, true
+		for r := unicode.SimpleFold(c); r != c; r = unicode.SimpleFold(r) {
+			if r < utf8.RuneSelf {
+				continue
+			}
+			enc := []byte(string(r))
+			table[enc[0]] = append(table[enc[0]], foldAlias{enc, byte(c)})
 		}
 	}
-	return -1, true
+	return table
+}()
+
+// find returns byte offsets in the original input. Ordinary non-ASCII
+// bytes break a partial match. Never join ASCII runs across them.
+func (a *asciiPattern) find(p []byte) (int, int) {
+	j, lastWide := 0, 0
+	for i := 0; i < len(p); {
+		c := p[i]
+		if c < utf8.RuneSelf {
+			c = lowerASCII(c)
+			i++
+		} else {
+			for _, alias := range asciiAliases[c] {
+				if bytes.HasPrefix(p[i:], alias.encoded) {
+					c = alias.lower
+					i += len(alias.encoded)
+					lastWide = i
+					break
+				}
+			}
+			if c >= utf8.RuneSelf {
+				j = 0
+				i++
+				continue
+			}
+		}
+		if j == 0 && c != a.lower[0] {
+			continue
+		}
+		j = a.advance(j, c)
+		if j == len(a.lower) {
+			start := i - j
+			// Only a hit containing a multibyte equivalent needs a
+			// rune walk. KMP prefix lengths count symbols, not bytes.
+			if lastWide > start {
+				start = i
+				for k := 0; k < j; k++ {
+					_, width := utf8.DecodeLastRune(p[:start])
+					start -= width
+				}
+			}
+			return start, i
+		}
+	}
+	return -1, -1
 }
 
 func (s *Searcher) matches(p []byte) bool {
 	if s.fold != nil {
-		if i, ok := s.fold.index(p); ok {
-			return i >= 0
-		}
+		i, _ := s.fold.find(p)
+		return i >= 0
 	}
 	if s.re != nil {
 		return s.re.Match(p)
@@ -175,14 +232,10 @@ func (s *Searcher) emitMatch(n int64, p []byte, send func(Event) error) error {
 	}
 	if s.fold != nil {
 		for {
-			i, ok := s.fold.index(p)
-			if !ok {
-				break
-			}
+			i, end := s.fold.find(p)
 			if i < 0 {
 				return nil
 			}
-			end := i + len(s.fold.lower)
 			if err := send(Event{Line: n, Text: string(p[i:end])}); err != nil {
 				return err
 			}
@@ -244,7 +297,7 @@ func (s *Searcher) Search(ctx context.Context, r io.Reader, fn func(Event) error
 	}
 	br := bufio.NewReaderSize(r, 16<<10)
 	// Only discard misses when they cannot be selected or needed as context.
-	skip := len(s.literal) > 0 && !o.Invert && (countOnly || o.Before == 0) &&
+	skip := (len(s.literal) > 0 || s.fold != nil) && !o.Invert && (countOnly || o.Before == 0) &&
 		(o.Mode == Block || (o.Mode == Auto && o.MaxMatches == 0))
 	var pending []Event
 	var head, after int
@@ -255,7 +308,7 @@ func (s *Searcher) Search(ctx context.Context, r io.Reader, fn func(Event) error
 			return count, err
 		}
 		if skip && after == 0 && br.Buffered() > 0 {
-			n += skipMisses(br, s.literal, o.MaxLineBytes)
+			n += s.skipMisses(br, o.MaxLineBytes)
 		}
 		p, err := readLine(ctx, br, &scratch, o.MaxLineBytes)
 		if err == io.EOF {
@@ -306,7 +359,7 @@ func (s *Searcher) Search(ctx context.Context, r io.Reader, fn func(Event) error
 // skipMisses searches only bytes already buffered, so a pipe never has to
 // supply a full block. Keep the candidate line and any incomplete suffix:
 // a literal may span two reads. readLine checks the candidate as usual.
-func skipMisses(br *bufio.Reader, literal []byte, max int) int64 {
+func (s *Searcher) skipMisses(br *bufio.Reader, max int) int64 {
 	size := br.Buffered()
 	// A larger block could hide an oversized line. Let readLine validate it.
 	if size > max {
@@ -314,7 +367,13 @@ func skipMisses(br *bufio.Reader, literal []byte, max int) int64 {
 	}
 	data, _ := br.Peek(size)
 	prefix := data
-	if hit := bytes.Index(data, literal); hit >= 0 {
+	var hit int
+	if s.fold != nil {
+		hit, _ = s.fold.find(data)
+	} else {
+		hit = bytes.Index(data, s.literal)
+	}
+	if hit >= 0 {
 		prefix = data[:hit]
 	}
 	end := bytes.LastIndexByte(prefix, '\n') + 1
