@@ -167,7 +167,7 @@ func BenchmarkFile(b *testing.B) {
 		defer os.Remove(path)
 		for _, limit := range []int64{1, 0} {
 			name := fmt.Sprintf("rows%d/max%d/", rows, limit)
-			b.Run(name+"Go", func(b *testing.B) {
+			b.Run(name+"grepx/in-process", func(b *testing.B) {
 				s := must(b, "hit", grep.Options{Fixed: true, MaxMatches: limit})
 				b.ReportAllocs()
 				b.ResetTimer()
@@ -183,27 +183,36 @@ func BenchmarkFile(b *testing.B) {
 					}
 				}
 			})
-			b.Run(name+"rg", func(b *testing.B) {
-				if os.Getenv("GREPX_RG") != "1" {
-					b.Skip("optional")
-				}
-				rg, err := exec.LookPath("rg")
-				if err != nil {
-					b.Skip(err)
-				}
-				args := []string{"--no-config", "-n", "-F"}
-				if limit == 1 {
-					args = append(args, "-m", "1")
-				}
-				args = append(args, "hit", path)
-				b.ResetTimer()
-				for i := 0; i < b.N; i++ {
-					out, err := exec.Command(rg, args...).Output()
-					if err != nil || string(out) != "1:hit\n" {
-						b.Fatal(err, string(out))
+			for _, cli := range []struct {
+				tool, enable, limitFlag string
+				flags                   []string
+			}{
+				{"rg", "GREPX_RG", "-m", []string{"--no-config", "-n", "-F"}},
+				{"sift", "GREPX_SIFT", "--limit", []string{"--no-conf", "--no-color", "--no-filename", "-n", "-Q"}},
+			} {
+				b.Run(name+cli.tool+"/subprocess", func(b *testing.B) {
+					if os.Getenv(cli.enable) != "1" {
+						b.Skip("set " + cli.enable + "=1")
 					}
-				}
-			})
+					exe, err := exec.LookPath(cli.tool)
+					if err != nil {
+						b.Fatal(err)
+					}
+					args := cli.flags
+					if limit == 1 {
+						args = append(args, cli.limitFlag, "1")
+					}
+					args = append(args, "hit", path)
+					// Time a fresh process per request, including output capture and wait.
+					b.ResetTimer()
+					for i := 0; i < b.N; i++ {
+						out, err := exec.Command(exe, args...).Output()
+						if err != nil || string(out) != "1:hit\n" {
+							b.Fatalf("%s: output %q, error %v", cli.tool, out, err)
+						}
+					}
+				})
+			}
 		}
 	}
 }

@@ -98,12 +98,44 @@ GREPX_LARGE=1 go test -cover ./...
 go vet ./...
 GOARCH=arm64 go test -c -o /tmp/grepx-arm64.test
 go test -run '^$' -bench BenchmarkFile -benchmem
-GREPX_RG=1 go test -run '^$' -bench BenchmarkFile -benchmem -count 5
+GREPX_RG=1 GREPX_SIFT=1 go test -run '^$' -bench BenchmarkFile -benchmem -benchtime=200ms -count=5
 ```
 
-GREPX_LARGE scans a synthetic 3 GiB stream. Benchmarks generate temporary
-64-line and 100,000-line files with seed 42 and a single first-line hit.
-max1 stops early and max0 scans to EOF. Go reuses a compiled matcher and
-opens the file each iteration. Optional rg timings include starting the process
-and capturing numbered output. Allocation counters exclude child memory.
-These are warm-file latency measurements, not cold-storage throughput.
+GREPX_LARGE scans a synthetic 3 GiB stream. Set either CLI variable independently
+to include just that tool. Each enabled executable must be on PATH.
+
+### End-to-end latency per search
+
+This benchmark models a Go service handling repeated file searches.
+
+- **grepx/in-process** reuses a compiled matcher. Each request opens and closes
+  the file and checks the line number and text in a Go callback.
+- **rg/subprocess** and **sift/subprocess** each launch a fresh executable from
+  Go via `exec.Command(...).Output()` per request. Timing includes process
+  startup, CLI initialization, search, output formatting, stdout capture,
+  waiting for exit and checking the result. Executable lookup is outside
+  the timer. Go allocation metrics exclude the child processes.
+
+All three use the same warm temporary file per size (seed 42), with exactly
+one literal hit on line 1. max1 requests one selected line. max0 scans to EOF.
+Every iteration checks line 1 and the text "hit". CLI equivalents follow.
+
+```sh
+rg --no-config -n -F -m 1 hit FILE
+sift --no-conf --no-color --no-filename -n -Q --limit 1 hit FILE
+# For max0 omit "-m 1" or "--limit 1".
+```
+
+Sample medians of five runs (200 ms benchmark target), Linux amd64,
+Go 1.13.12 driver and grepx, ripgrep 15.2.0, sift 76db109 built with Go 1.23.12.
+
+| Rows | Selected line limit | grepx (in-process) | rg (subprocess) | sift (subprocess) |
+|---:|---:|---:|---:|---:|
+| 64 | 1 | 43.9 µs | 28.84 ms | 78.22 ms |
+| 64 | Unlimited | 33.0 µs | 14.54 ms | 57.95 ms |
+| 100000 | 1 | 23.9 µs | 9.23 ms | 36.39 ms |
+| 100000 | Unlimited | 11.53 ms | 14.13 ms | 80.05 ms |
+
+These results compare integration choices. They do not isolate matcher speed
+or process startup cost. Scheduling, file cache and hit position affect timing.
+Repeat on the target host before projecting service latency.
