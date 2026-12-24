@@ -49,6 +49,7 @@ type Searcher struct {
 	opt     Options
 	literal []byte
 	re      *regexp.Regexp
+	fold    *asciiPattern
 }
 
 // Compile validates options and prepares a reusable matcher.
@@ -70,6 +71,9 @@ func Compile(pattern string, o Options) (*Searcher, error) {
 		if !o.Word && !o.IgnoreCase && pattern != "" {
 			s.literal = []byte(pattern)
 			return s, nil
+		}
+		if o.IgnoreCase && !o.Word && pattern != "" {
+			s.fold = compileASCII(pattern)
 		}
 		pattern = regexp.QuoteMeta(pattern)
 	}
@@ -94,7 +98,68 @@ func Compile(pattern string, o Options) (*Searcher, error) {
 	return s, nil
 }
 
+// asciiPattern uses KMP to bound work on repetitive inputs without
+// allocating a lowercase copy of each line.
+type asciiPattern struct {
+	lower  []byte
+	prefix []int
+}
+
+func lowerASCII(c byte) byte {
+	if 'A' <= c && c <= 'Z' {
+		return c + ('a' - 'A')
+	}
+	return c
+}
+
+func compileASCII(pattern string) *asciiPattern {
+	for i := 0; i < len(pattern); i++ {
+		if pattern[i] >= 128 {
+			return nil
+		}
+	}
+	a := &asciiPattern{lower: []byte(pattern), prefix: make([]int, len(pattern))}
+	for i, c := range a.lower {
+		a.lower[i] = lowerASCII(c)
+		if i > 0 {
+			a.prefix[i] = a.advance(a.prefix[i-1], a.lower[i])
+		}
+	}
+	return a
+}
+
+func (a *asciiPattern) advance(j int, c byte) int {
+	for j > 0 && a.lower[j] != c {
+		j = a.prefix[j-1]
+	}
+	if a.lower[j] == c {
+		return j + 1
+	}
+	return 0
+}
+
+// A non-ASCII byte before a hit requires retrying the whole remaining
+// input: a Unicode fold (e.g. Kelvin sign to K) may complete a partial hit.
+func (a *asciiPattern) index(p []byte) (int, bool) {
+	j := 0
+	for i, c := range p {
+		if c >= 128 {
+			return -1, false
+		}
+		j = a.advance(j, lowerASCII(c))
+		if j == len(a.lower) {
+			return i + 1 - j, true
+		}
+	}
+	return -1, true
+}
+
 func (s *Searcher) matches(p []byte) bool {
+	if s.fold != nil {
+		if i, ok := s.fold.index(p); ok {
+			return i >= 0
+		}
+	}
 	if s.re != nil {
 		return s.re.Match(p)
 	}
@@ -107,6 +172,22 @@ func (s *Searcher) emitMatch(n int64, p []byte, send func(Event) error) error {
 	}
 	if s.opt.Invert {
 		return nil
+	}
+	if s.fold != nil {
+		for {
+			i, ok := s.fold.index(p)
+			if !ok {
+				break
+			}
+			if i < 0 {
+				return nil
+			}
+			end := i + len(s.fold.lower)
+			if err := send(Event{Line: n, Text: string(p[i:end])}); err != nil {
+				return err
+			}
+			p = p[end:]
+		}
 	}
 	if s.re != nil {
 		for _, span := range s.re.FindAllIndex(p, -1) {

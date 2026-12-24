@@ -167,3 +167,50 @@ Go 1.13.12 driver and grepx, ripgrep 15.2.0, sift 76db109 built with Go 1.23.12.
 These results compare integration choices. They do not isolate matcher speed
 or process startup cost. Scheduling, file cache and hit position affect timing.
 Repeat on the target host before projecting service latency.
+
+### Fixed strings with IgnoreCase
+
+For a nonempty ASCII literal with Fixed and IgnoreCase enabled and Word
+disabled, Compile builds a KMP prefix table once. The scanner folds ASCII
+bytes during comparison without allocating a lowercased line. If a non-ASCII
+byte appears before a match, Go regexp checks the remaining input, including
+any partial prefix. For example, "disk" also matches "DIſK". OnlyMatching
+returns the original spelling. Non-ASCII patterns, empty patterns and Word
+use regexp directly. This optimization operates within individual lines.
+
+### Workload benchmarks
+
+```sh
+go test -run '^$' -bench 'Benchmark(IgnoreCase|Text)$' -benchtime=200ms -benchmem -count=5
+GREPX_GIB=1 go test -run '^$' -bench '^BenchmarkFile1GiB$' -benchtime=1x -benchmem -count=3
+```
+
+BenchmarkIgnoreCase compares a compiled fixed matcher against the equivalent
+quoted case-insensitive regexp on identical input. BenchmarkText scans
+Chinese text, JSONL and a 4 MiB JSON line. Both use in-memory readers and
+verify counts. Sample medians on Linux amd64 with Go 1.13.12 follow.
+
+| Input (4096 lines) | Fixed IgnoreCase | Regexp |
+|---|---:|---:|
+| ASCII miss | 0.79 ms | 5.99 ms |
+| ASCII hit | 1.23 ms | 22.38 ms |
+| Repeated ASCII prefix | 23.41 ms | 367.62 ms |
+| Unicode fold | 7.38 ms | 3.42 ms |
+
+The fallback can scan a prefix twice. Timings varied on the shared host.
+A separate five-run Unicode check with -cpu=1 and -benchtime=300ms measured
+2.14 ms fixed and 1.75 ms regexp. BenchmarkText measured 440 MB/s for
+Chinese text, 159 MB/s for JSONL and 630 MB/s for the 4 MiB line. The long
+line allocated about 22 MiB cumulatively per scan as scratch space grew.
+
+BenchmarkFile1GiB needs more than 1 GiB free in TMPDIR. Choose a disk-backed
+directory if the system temporary directory is a RAM filesystem. The benchmark
+writes every byte, syncs, closes and verifies a 1,073,741,824-byte file before
+timing. Each iteration reopens it and verifies 1024 selected lines, one per
+MiB, among 256-byte records. Cleanup is outside the timer. The median full
+scan took 291 ms (3693 MB/s, 5 allocations) with a warm page cache.
+This does not measure cold disk bandwidth.
+
+## License
+
+[MIT](LICENSE) © 2026 caozhuozi
