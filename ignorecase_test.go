@@ -1,0 +1,52 @@
+package grep_test
+
+import (
+	"context"
+	"math/rand"
+	"reflect"
+	"regexp"
+	"strings"
+	"testing"
+
+	"github.com/caozhuozi/grepx"
+)
+
+func TestFixedIgnoreCase(t *testing.T) {
+	rows := []string{"", "DIſK disk DISK diSK", "x.K x.k x.K", "中文错误Éé", "AaAaaB", "AaAaA", "SſsKkK", "[a] [A] [B]", "@ ` [ {", "Straße STRASSE", "\xffK", "Σσς", strings.Repeat("a", 16383) + "bC"}
+	rng := rand.New(rand.NewSource(42))
+	alphabet := []rune("aAbBcCkKsSKſ中Éé.[]")
+	for i := 0; i < 100; i++ {
+		runes := make([]rune, rng.Intn(80))
+		for j := range runes {
+			runes[j] = alphabet[rng.Intn(len(alphabet))]
+		}
+		rows = append(rows, string(runes))
+	}
+	input := strings.Join(rows, "\r\n")
+	for _, p := range []string{"disk", "x.k", "é", "aa", "aaaab", "abc", "[A]", "s", "k", "sk", "SS", "σ", "@", "[", ""} {
+		ref := regexp.MustCompile("(?i)" + regexp.QuoteMeta(p))
+		for _, word := range []bool{false, true} {
+			if word {
+				ref = regexp.MustCompile("(?i)\\b(?:" + regexp.QuoteMeta(p) + ")\\b")
+			}
+			var want []grep.Event
+			var lines int64
+			for i, row := range rows {
+				if ref.MatchString(row) {
+					lines++
+				}
+				for _, hit := range ref.FindAllString(row, -1) {
+					if hit != "" {
+						want = append(want, grep.Event{Line: int64(i + 1), Text: hit})
+					}
+				}
+			}
+			s := must(t, p, grep.Options{Fixed: true, IgnoreCase: true, Word: word, OnlyMatching: true})
+			var got []grep.Event
+			n, err := s.Search(context.Background(), strings.NewReader(input), func(e grep.Event) error { got = append(got, e); return nil })
+			if err != nil || n != lines || !reflect.DeepEqual(got, want) {
+				t.Fatalf("pattern %q word=%v: %d lines, %d events, %v; want %d lines, %d events", p, word, n, len(got), err, lines, len(want))
+			}
+		}
+	}
+}
