@@ -167,22 +167,27 @@ func BenchmarkFile(b *testing.B) {
 		defer os.Remove(path)
 		for _, limit := range []int64{1, 0} {
 			name := fmt.Sprintf("rows%d/max%d/", rows, limit)
-			b.Run(name+"grepx/in-process", func(b *testing.B) {
-				s := must(b, "hit", grep.Options{Fixed: true, MaxMatches: limit})
-				b.ReportAllocs()
-				b.ResetTimer()
-				for i := 0; i < b.N; i++ {
-					n, err := s.File(context.Background(), path, func(e grep.Event) error {
-						if e.Line != 1 || e.Text != "hit" {
-							b.Fatal(e)
+			for _, mode := range []struct {
+				name string
+				mode grep.Mode
+			}{{"auto", grep.Auto}, {"line", grep.Line}, {"block", grep.Block}} {
+				b.Run(name+"grepx/in-process/"+mode.name, func(b *testing.B) {
+					s := must(b, "hit", grep.Options{Fixed: true, MaxMatches: limit, Mode: mode.mode})
+					b.ReportAllocs()
+					b.ResetTimer()
+					for i := 0; i < b.N; i++ {
+						n, err := s.File(context.Background(), path, func(e grep.Event) error {
+							if e.Line != 1 || e.Text != "hit" {
+								b.Fatal(e)
+							}
+							return nil
+						})
+						if err != nil || n != 1 {
+							b.Fatal(n, err)
 						}
-						return nil
-					})
-					if err != nil || n != 1 {
-						b.Fatal(n, err)
 					}
-				}
-			})
+				})
+			}
 			for _, cli := range []struct {
 				tool, enable, limitFlag string
 				flags                   []string
@@ -232,5 +237,91 @@ func TestLargeStream(t *testing.T) {
 	n, err := s.Search(context.Background(), io.LimitReader(block, lines*4096), nil)
 	if err != nil || n != lines {
 		t.Fatal(n, err)
+	}
+}
+
+func TestModes(t *testing.T) {
+	if _, err := grep.Compile("x", grep.Options{Mode: 99}); err == nil {
+		t.Fatal("accepted invalid mode")
+	}
+	// Place the first byte of the literal at the end of the first buffer.
+	split := "a\n" + strings.Repeat("x", 16381) + "中文中文\r\nnext\n"
+	input := split + strings.Repeat("miss\r\n\n", 6000) + "中文\n中文\nlast\n中文"
+	for _, o := range []grep.Options{
+		{Fixed: true}, {Fixed: true, MaxMatches: 1, After: 2}, {Fixed: true, After: 2, OnlyMatching: true},
+		{Fixed: true, Before: 2, After: 1}, {Fixed: true, CountOnly: true, Before: 2},
+		{Fixed: true, Invert: true, MaxMatches: 4}, {Fixed: true, MaxLineBytes: 50}, {},
+	} {
+		var want []grep.Event
+		var total int64
+		var failure error
+		for _, mode := range []grep.Mode{grep.Line, grep.Block, grep.Auto} {
+			o.Mode = mode
+			var got []grep.Event
+			n, err := must(t, "中文", o).Search(context.Background(), strings.NewReader(input), func(e grep.Event) error { got = append(got, e); return nil })
+			if mode == grep.Line {
+				want, total, failure = got, n, err
+				continue
+			}
+			if n != total || err != failure || !reflect.DeepEqual(got, want) {
+				t.Fatalf("%+v: count=%d error=%v events=%d, want %d %v %d", o, n, err, len(got), total, failure, len(want))
+			}
+		}
+	}
+}
+func TestBlockStop(t *testing.T) {
+	for _, mode := range []grep.Mode{grep.Auto, grep.Block} {
+		s := must(t, "hit", grep.Options{Mode: mode, Fixed: true, MaxMatches: 1, After: 1})
+		r := chunks{"a\nb\nhit\nlast\n", "untouched"}
+		var events []grep.Event
+		n, err := s.Search(context.Background(), &r, func(e grep.Event) error { events = append(events, e); return nil })
+		if n != 1 || err != nil || len(r) != 1 || !reflect.DeepEqual(events, []grep.Event{{3, "hit", false}, {4, "last", true}}) {
+			t.Fatal(n, err, r, events)
+		}
+	}
+}
+
+func TestBlockErrors(t *testing.T) {
+	s := must(t, "hit", grep.Options{Mode: grep.Block, Fixed: true})
+	r := chunks{"a\nb\nhit\nmiss\n"}
+	if n, err := s.Search(context.Background(), &r, nil); n != 1 || err != stop {
+		t.Fatal(n, err)
+	}
+	for _, cancelled := range []bool{false, true} {
+		ctx, cancel := context.WithCancel(context.Background())
+		n, err := s.Search(ctx, strings.NewReader("a\nb\nhit\nhit"), func(e grep.Event) error {
+			if cancelled {
+				cancel()
+				return nil
+			}
+			return stop
+		})
+		cancel()
+		if n != 1 || cancelled && err != context.Canceled || !cancelled && err != stop {
+			t.Fatal(n, err)
+		}
+	}
+}
+
+func TestBlockBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		input, pattern string
+		max            int
+		line           int64
+		err            error
+	}{
+		{"a\nmiss\nmiss\n", "hit", 0, 0, nil},
+		{"a\nmiss\r\nhit", "hit", 0, 3, nil},
+		{"a\nmiss\r\nhit\r\n", "\r", 0, 0, nil},
+		{"a\nmiss\nhit\n", "s\nh", 0, 0, nil},
+		{"a\ntoo long\nhit\n", "hit", 3, 0, grep.ErrLineTooLong},
+		{"a\n" + strings.Repeat("x", 16382) + "hit\n", "hit", 0, 2, nil},
+	} {
+		s := must(t, tc.pattern, grep.Options{Mode: grep.Block, Fixed: true, MaxLineBytes: tc.max})
+		var line int64
+		n, err := s.Search(context.Background(), strings.NewReader(tc.input), func(e grep.Event) error { line = e.Line; return nil })
+		if err != tc.err || line != tc.line || (n == 0) != (tc.line == 0) || n > 1 {
+			t.Fatal(tc.pattern, n, line, err)
+		}
 	}
 }

@@ -14,8 +14,22 @@ import (
 // ErrLineTooLong indicates that a line exceeded MaxLineBytes.
 var ErrLineTooLong = errors.New("grep: line too long")
 
+// Mode chooses how to find candidate lines. Selection semantics never change.
+type Mode uint8
+
+const (
+	// Auto enables block skipping for eligible unlimited searches.
+	Auto Mode = iota
+	// Line checks every line individually.
+	Line
+	// Block also tries block skipping on limited searches. Ineligible
+	// searches and partial lines use the line scanner.
+	Block
+)
+
 // Options controls line selection and delivery. Zero values select regexp mode.
 type Options struct {
+	Mode                            Mode
 	Fixed, IgnoreCase, Word, Invert bool
 	CountOnly, OnlyMatching         bool
 	Before, After                   int
@@ -39,6 +53,9 @@ type Searcher struct {
 
 // Compile validates options and prepares a reusable matcher.
 func Compile(pattern string, o Options) (*Searcher, error) {
+	if o.Mode > Block {
+		return nil, errors.New("grep: invalid search mode")
+	}
 	if o.Before < 0 || o.After < 0 || o.MaxMatches < 0 || o.MaxLineBytes < 0 {
 		return nil, errors.New("grep: negative limit or context")
 	}
@@ -145,6 +162,9 @@ func (s *Searcher) Search(ctx context.Context, r io.Reader, fn func(Event) error
 		return ctx.Err()
 	}
 	br := bufio.NewReaderSize(r, 16<<10)
+	// Only discard misses when they cannot be selected or needed as context.
+	skip := len(s.literal) > 0 && !o.Invert && (countOnly || o.Before == 0) &&
+		(o.Mode == Block || (o.Mode == Auto && o.MaxMatches == 0))
 	var pending []Event
 	var head, after int
 	var count int64
@@ -152,6 +172,9 @@ func (s *Searcher) Search(ctx context.Context, r io.Reader, fn func(Event) error
 	for n := int64(1); ; n++ {
 		if err := ctx.Err(); err != nil {
 			return count, err
+		}
+		if skip && after == 0 && br.Buffered() > 0 {
+			n += skipMisses(br, s.literal, o.MaxLineBytes)
 		}
 		p, err := readLine(ctx, br, &scratch, o.MaxLineBytes)
 		if err == io.EOF {
@@ -197,6 +220,30 @@ func (s *Searcher) Search(ctx context.Context, r io.Reader, fn func(Event) error
 			return count, ctx.Err()
 		}
 	}
+}
+
+// skipMisses searches only bytes already buffered, so a pipe never has to
+// supply a full block. Keep the candidate line and any incomplete suffix:
+// a literal may span two reads. readLine checks the candidate as usual.
+func skipMisses(br *bufio.Reader, literal []byte, max int) int64 {
+	size := br.Buffered()
+	// A larger block could hide an oversized line. Let readLine validate it.
+	if size > max {
+		return 0
+	}
+	data, _ := br.Peek(size)
+	prefix := data
+	if hit := bytes.Index(data, literal); hit >= 0 {
+		prefix = data[:hit]
+	}
+	end := bytes.LastIndexByte(prefix, '\n') + 1
+	if end == 0 {
+		return 0
+	}
+	lines := bytes.Count(prefix[:end], []byte{'\n'})
+	// end never exceeds Buffered, so Discard cannot read or fail.
+	br.Discard(end)
+	return int64(lines)
 }
 
 // Borrow short lines directly from br. Allow a CR to straddle the buffer edge.

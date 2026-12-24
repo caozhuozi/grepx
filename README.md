@@ -39,6 +39,34 @@ failure. Search leaves the reader open. Share a compiled searcher across
 goroutines with separate readers. Callbacks run synchronously in input order.
 To collect results, append events to your own slice. Their strings remain valid.
 
+## Search modes
+
+Set `Options.Mode` when compiling a searcher. Existing callers get `grep.Auto`.
+
+| Mode | Behavior |
+|---|---|
+| `grep.Auto` | Use block skipping for eligible unlimited searches. Stay line by line when MaxMatches is positive. |
+| `grep.Line` | Check each line. Useful for early hits and dense matches. |
+| `grep.Block` | Try block skipping even with a limit, for example when the first hit is far into a log. |
+
+```go
+s, err := grep.Compile("ERROR", grep.Options{
+    Mode: grep.Block, Fixed: true, MaxMatches: 10,
+})
+```
+
+The fast path searches buffered bytes for a nonempty, case-sensitive fixed
+string. It skips complete nonmatching lines in one step, counts their LFs,
+and leaves the candidate line and incomplete suffix to the line reader.
+It never waits for a whole block. The same line reader handles long lines,
+CRLF, fragments and callbacks in every mode.
+
+Regexps, Word, IgnoreCase, Invert and required leading context use line
+scanning. Trailing context is read line by line. Count-only searches need
+no context. A buffer larger than MaxLineBytes is checked line by line
+until skipping is safe. Block is an optimization hint. Dense hits can
+make the extra search more expensive than Line.
+
 ## Semantics
 
 - Compile checks Go regexp syntax. Fixed quotes metacharacters and uses byte
@@ -98,7 +126,7 @@ GREPX_LARGE=1 go test -cover ./...
 go vet ./...
 GOARCH=arm64 go test -c -o /tmp/grepx-arm64.test
 go test -run '^$' -bench BenchmarkFile -benchmem
-GREPX_RG=1 GREPX_SIFT=1 go test -run '^$' -bench BenchmarkFile -benchmem -benchtime=200ms -count=5
+GREPX_RG=1 GREPX_SIFT=1 go test -run '^$' -bench BenchmarkFile -benchmem -benchtime=150ms -count=5
 ```
 
 GREPX_LARGE scans a synthetic 3 GiB stream. Set either CLI variable independently
@@ -126,15 +154,15 @@ sift --no-conf --no-color --no-filename -n -Q --limit 1 hit FILE
 # For max0 omit "-m 1" or "--limit 1".
 ```
 
-Sample medians of five runs (200 ms benchmark target), Linux amd64,
+Sample medians of five runs (150 ms benchmark target), Linux amd64,
 Go 1.13.12 driver and grepx, ripgrep 15.2.0, sift 76db109 built with Go 1.23.12.
 
-| Rows | Selected line limit | grepx (in-process) | rg (subprocess) | sift (subprocess) |
-|---:|---:|---:|---:|---:|
-| 64 | 1 | 43.9 µs | 28.84 ms | 78.22 ms |
-| 64 | Unlimited | 33.0 µs | 14.54 ms | 57.95 ms |
-| 100000 | 1 | 23.9 µs | 9.23 ms | 36.39 ms |
-| 100000 | Unlimited | 11.53 ms | 14.13 ms | 80.05 ms |
+| Rows | Limit | Auto | Line | Block | rg (subprocess) | sift (subprocess) |
+|---:|---:|---:|---:|---:|---:|---:|
+| 64 | 1 | 11.8 µs | 15.1 µs | 19.6 µs | 11.74 ms | 22.17 ms |
+| 64 | Unlimited | 20.5 µs | 21.4 µs | 21.6 µs | 10.82 ms | 40.13 ms |
+| 100000 | 1 | 25.2 µs | 27.7 µs | 17.8 µs | 5.04 ms | 51.30 ms |
+| 100000 | Unlimited | 2.10 ms | 7.19 ms | 1.67 ms | 8.44 ms | 13.57 ms |
 
 These results compare integration choices. They do not isolate matcher speed
 or process startup cost. Scheduling, file cache and hit position affect timing.
